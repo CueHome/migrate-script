@@ -1,7 +1,8 @@
 #!/bin/sh
 # CUE HA UPGRADE INVENTORY v2
 # Run from MeshCentral: select ALL the hubs > Run Commands > Bash, and paste the one-liner from ha-2026-12-test\MESHCENTRAL-RUN.md.
-# READ-ONLY: changes nothing on the hub, writes no file.
+# READ-ONLY: changes nothing on the hub. It keeps one result file, /tmp/cue-inventory-<hub id>.txt, and can send it
+# to cue-ha-inventory-receiver.py (MeshCentral Run Commands shows no output).
 # It reports what a hub runs today (HA version, EVERY integration in use, device models, services the
 # automations call, custom drivers, YAML, Node-RED, host limits) and flags what will break or must be
 # checked before a big Home Assistant update.
@@ -437,6 +438,7 @@ PY
 }
 
 # ---- run it
+run() {
 if [ "$HARUN" = "true" ]; then
   prog | tm 120 docker exec -i -e CFG=/config \
     -e H_ID -e H_NAME -e H_IP -e H_TIME -e H_OS -e H_KERNEL -e H_ARCH -e H_CPUS -e H_MEM_MB -e H_MEMAVAIL_MB -e H_DOCKER -e H_DOCKER_ARCH \
@@ -453,4 +455,22 @@ else
     echo "host=$H_NAME ip=$H_IP arch=$H_ARCH docker=$H_DOCKER ($H_DOCKER_ARCH) net=$H_NET"
     echo "containers:"; echo "$H_CONTAINERS"
   fi
+fi
+}
+
+# ---- keep the result: MeshCentral's Run Commands shows no output, so the hub saves it and can send it to the receiver
+# (cue-ha-inventory-receiver.py). To send: CUE_INV_URL=https://<server>:<port>/upload CUE_INV_KEY=<secret> sh cue-ha-inventory.sh
+OUT=$(run 2>&1)
+printf '%s\n' "$OUT"
+umask 077
+RF="/tmp/cue-inventory-${H_ID:-unknown}.txt"
+printf '%s\n' "$OUT" > "$RF" 2>/dev/null && echo "SAVED $RF (delete it when done)"
+if [ -n "$CUE_INV_URL" ]; then
+  U="$CUE_INV_URL?id=${H_ID:-$H_NAME}"
+  if command -v curl >/dev/null 2>&1; then
+    R=$(curl -sS -m 40 -o /dev/null -w '%{http_code}' -X POST -H "X-Cue-Key: $CUE_INV_KEY" --data-binary "@$RF" "$U" 2>&1)
+  else
+    R=$(wget -q -T 40 -O /dev/null --header="X-Cue-Key: $CUE_INV_KEY" --post-file="$RF" "$U" 2>&1 && echo 200 || echo failed)
+  fi
+  echo "UPLOAD to $CUE_INV_URL: $R (200 = received)"
 fi
