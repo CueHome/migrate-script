@@ -40,15 +40,19 @@ fi
 DROOT=$(tm 10 docker info --format '{{.DockerRootDir}}' 2>/dev/null)
 export H_NAME=$(hostname 2>/dev/null)
 export H_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-# hub id: hostnames and 192.168.x.x addresses repeat across homes, so use the last 8 characters of the
-# agent serial (or a short hash of the machine id) to tell hubs apart in a many-hub run
+# hub id = the hub's serial number (the one in the cloud inventory): hostnames and 192.168.x.x addresses repeat
+# across homes. Read it from the hub container (/app/serial_no) and from the agent's info.json; they should match.
 INFO=""
 for F in "$(dirname "${CFGH:-/srv/homeassistant/homeassistant}")/agent/.storage/info.json" /srv/homeassistant/agent/.storage/info.json; do
   [ -f "$F" ] && INFO=$F && break
 done
 SER=""; [ -n "$INFO" ] && SER=$(sed -n 's/.*"serial_number"[^"]*"\([^"]*\)".*/\1/p' "$INFO" 2>/dev/null | head -1)
-if [ -n "$SER" ]; then export H_ID=$(echo "$SER" | awk '{print substr($0, length($0)-7)}')
-else export H_ID=$(sha256sum /etc/machine-id 2>/dev/null | cut -c1-8); fi
+CU=""; [ -n "$D" ] && CU=$(tm 10 docker ps --format '{{.Names}}|{{.Image}}' 2>/dev/null | awk -F'|' 'tolower($2) ~ /cuehome-local/ {print $1; exit}')
+HSER=""; [ -n "$D" ] && HSER=$(tm 10 docker exec "${CU:-cuehome}" cat /app/serial_no 2>/dev/null | tr -d ' \r\n\t' | cut -c1-40)
+export H_SERIAL="$HSER" H_SERIAL_AGENT="$SER"
+ID=$HSER; case "$ID" in ""|UNKNOWN|unknown) ID=$SER;; esac
+[ -z "$ID" ] && ID=$(sha256sum /etc/machine-id 2>/dev/null | cut -c1-8)  # last resort: a short hash of the machine id
+export H_ID="$ID"
 export H_TIME=$(date -u '+%Y-%m-%d %H:%M UTC')
 export H_OS=$( (. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME") )
 export H_KERNEL=$(uname -r)
@@ -314,6 +318,11 @@ hs = R["host"]
 net = dict(x.split("=", 1) for x in hs.get("net", "").split() if "=" in x)
 if not R["ha"]["container"]:
     flag("BLOCK", "NO_HA_CONTAINER", "no HA container found: is this a hub?")
+sa, sg = hs.get("serial") or "", hs.get("serial_agent") or ""
+if not sa or sa.upper() == "UNKNOWN":
+    flag("CHECK", "SERIAL_MISSING", "hub serial file (/app/serial_no) is empty or UNKNOWN (agent serial: %s)" % (sg or "none"))
+elif sg and sa != sg:
+    flag("CHECK", "SERIAL_MISMATCH", "hub serial %s differs from the agent's info.json serial %s (backup and restore use the agent one)" % (sa, sg))
 if hs.get("docker_arch") not in (None, "", "amd64", "arm64"):
     flag("BLOCK", "ARCH_32BIT", "Docker arch is %s: the 2026.12 image needs 64-bit (amd64/arm64)" % hs.get("docker_arch"))
 if net.get("pypi") == "000" or net.get("pyfiles") == "000":
@@ -378,8 +387,9 @@ for c in R["containers"]:
 
 # ---- human summary
 P("=" * 70)
-P("CUE HA UPGRADE INVENTORY v2   %s   %s   id %s   %s" % (hs.get("name"), hs.get("ip"), hs.get("id") or "?", hs.get("time")))
+P("CUE HA UPGRADE INVENTORY v2   %s   %s   serial %s   %s" % (hs.get("name"), hs.get("ip"), hs.get("id") or "?", hs.get("time")))
 P("=" * 70)
+P("SERIAL hub %s | agent info.json %s" % (hs.get("serial") or "none", hs.get("serial_agent") or "none"))
 P("HOST   %s | kernel %s | %s | docker %s (%s) | %s cpu | %s MB ram (%s free)" % (hs.get("os"), hs.get("kernel"), hs.get("arch"), hs.get("docker"), hs.get("docker_arch"), hs.get("cpus"), hs.get("mem_mb"), hs.get("memavail_mb")))
 P("DISK   free for docker %s MB | free next to config %s MB | root mount: %s" % (hs.get("disk_docker_mb"), hs.get("disk_cfg_mb"), hs.get("root_opts")))
 P("NET    " + hs.get("net", "?") + "   (200/301/401/404 = reachable, 000 = not)")
@@ -441,7 +451,7 @@ PY
 run() {
 if [ "$HARUN" = "true" ]; then
   prog | tm 120 docker exec -i -e CFG=/config \
-    -e H_ID -e H_NAME -e H_IP -e H_TIME -e H_OS -e H_KERNEL -e H_ARCH -e H_CPUS -e H_MEM_MB -e H_MEMAVAIL_MB -e H_DOCKER -e H_DOCKER_ARCH \
+    -e H_ID -e H_SERIAL -e H_SERIAL_AGENT -e H_NAME -e H_IP -e H_TIME -e H_OS -e H_KERNEL -e H_ARCH -e H_CPUS -e H_MEM_MB -e H_MEMAVAIL_MB -e H_DOCKER -e H_DOCKER_ARCH \
     -e H_DISK_DOCKER_MB -e H_DISK_CFG_MB -e H_ROOT_OPTS -e H_NET -e H_CONTAINERS -e H_NODERED -e H_LOGWARN -e H_HA_CONTAINER -e H_HA_IMAGE \
     "$HA" python3 -
 else
